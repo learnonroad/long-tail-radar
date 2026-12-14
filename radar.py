@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""
+Long-Tail Radar — an AI agent that watches Solana's long tail.
+
+It pulls live CoinGecko data (onchain DEX pools on Solana + the
+Solana-ecosystem market list for a category baseline), detects
+anomalies in the pools nobody has time to watch, scores each one
+for signal and risk with transparent deterministic rules, and emits
+a cited brief: what moved, the evidence numbers behind every claim,
+and an explicit list of what it could not verify.
+
+Read-only. No trading, no wallet, no LLM API. Python stdlib only.
+
+Usage:
+    python3 radar.py              # live data, brief to stdout + files
+    python3 radar.py --offline    # bundled sample data (demo mode)
+    python3 radar.py --top 5      # show top 5 watch candidates
+    python3 radar.py --json       # machine-readable output
+
+Built during the CoinGecko x Superteam "Long Tail" hackathon
+(Dec 2026), AI Agents track.
+"""
+
+import argparse
+import html
+import json
+import math
+import os
+import statistics
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+API = "https://api.coingecko.com/api/v3"
+POOLS_URL = API + "/onchain/networks/solana/trending_pools"
+NEW_POOLS_URL = API + "/onchain/networks/solana/new_pools"
+MARKETS_URL = (
+    API + "/coins/markets?vs_currency=usd&category=solana-ecosystem"
+    "&order=volume_desc&per_page=250&page=1"
+    "&price_change_percentage=1h,24h,7d"
+)
+HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE_DIR = os.path.join(HERE, ".cache")
+SAMPLE_PATH = os.path.join(HERE, "sample_data.json")
+CACHE_TTL = 120  # seconds; free tier is rate-limited, cache aggressively
+STABLES = {"usdt", "usdc", "dai", "usds", "pyusd", "usde", "fdusd", "tusd"}
+
+
+# ---------------------------------------------------------------- data layer
+
+def _fetch_json(url, timeout=20):
+    headers = {"User-Agent": "long-tail-radar/1.0 (hackathon demo)"}
+    # Optional free Demo API key (coingecko.com/en/api) raises rate limits.
+    # Without it the keyless tier works until its quota runs out, then the
+    # cache/sample fallback below keeps the demo alive.
+    api_key = os.environ.get("COINGECKO_API_KEY")
+    if api_key:
+        headers["x-cg-demo-api-key"] = api_key
+    last_exc = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(5)
+    raise last_exc
+
+
+def _cache_path(name):
+    return os.path.join(CACHE_DIR, name + ".json")
+
+
+def fetch(name, url, offline=False):
+    """Live -> fresh cache -> stale cache -> bundled sample. Returns (data, source)."""
+    if not offline:
+        try:
+            data = _fetch_json(url)
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(_cache_path(name), "w") as f:
+                json.dump({"fetched_at": time.time(), "data": data}, f)
+            return data, "live CoinGecko API"
+        except Exception as exc:  # rate limit, network, anything
+            print(f"[radar] live fetch failed for {name}: {exc}", file=sys.stderr)
+    path = _cache_path(name)
+    if os.path.exists(path):
+        with open(path) as f:
+            blob = json.load(f)
+        age = time.time() - blob["fetched_at"]
+        if offline or age < CACHE_TTL:
+            return blob["data"], f"cache ({int(age)}s old)"
+    if os.path.exists(SAMPLE_PATH):
+        with open(SAMPLE_PATH) as f:
+            sample = json.load(f)
+        if name in sample:
+            return sample[name], "bundled sample data (captured " + sample.get(
+                "captured_at", "unknown"
+            ) + ")"
+    raise RuntimeError(f"no data available for {name}")
+
+
+def fnum(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# ------------------------------------------------------------- feature layer
+
+def pool_features(pool, now):
+    a = pool["attributes"]
+    vol = a.get("volume_usd") or {}
+    chg = a.get("price_change_percentage") or {}
+    tx = a.get("transactions") or {}
+    h1_tx = tx.get("h1") or {}
+    reserve = fnum(a.get("reserve_in_usd"))
+    fdv = fnum(a.get("fdv_usd"))
+    h1_vol = fnum(vol.get("h1"))
+    h24_vol = fnum(vol.get("h24"))
+    buys, sells = fnum(h1_tx.get("buys")), fnum(h1_tx.get("sells"))
+    created = a.get("pool_created_at")
+    age_hours = None
+    if created:
+        try:
+            born = datetime.fromisoformat(created.replace("Z", "+00:00"))
+            age_hours = max(0.0, (now - born).total_seconds() / 3600)
+        except ValueError:
+            pass
+    return {
+        "name": a.get("name", "?"),
+        "address": a.get("address", ""),
+        "price_usd": fnum(a.get("base_token_price_usd")),
+        "reserve_usd": reserve,
+        "fdv_usd": fdv,
+        "liq_ratio": (reserve / fdv) if fdv > 0 else 0.0,
+        "h1_vol": h1_vol,
+        "h24_vol": h24_vol,
+        "vol_accel": (h1_vol / (h24_vol / 24)) if h24_vol > 0 else 0.0,
+        "turnover": (h24_vol / reserve) if reserve > 0 else 0.0,
+        "buy_pressure": (buys / (buys + sells)) if (buys + sells) > 0 else 0.5,
+        "h1_buys": int(buys),
+        "h1_sells": int(sells),
+        "unique_traders_h1": int(fnum(h1_tx.get("unique_traders"))),
+        "chg_h1": fnum(chg.get("h1")),
+        "chg_h6": fnum(chg.get("h6")),
+        "chg_h24": fnum(chg.get("h24")),
+        "age_hours": age_hours,
+    }
+
+
+def category_baseline(markets):
+    """Median behaviour of the Solana ecosystem list, stables excluded."""
+    rows = [
+        m for m in markets
+        if (m.get("symbol") or "").lower() not in STABLES
+        and m.get("market_cap")
+    ]
+    if not rows:
+        return None
+    chg24 = [m["price_change_percentage_24h"] for m in rows
+             if m.get("price_change_percentage_24h") is not None]
+    vol_mcap = [m["total_volume"] / m["market_cap"] for m in rows
+                if m.get("total_volume") and m.get("market_cap")]
+    return {
+        "coins": len(rows),
+        "median_chg24": statistics.median(chg24) if chg24 else 0.0,
+        "median_vol_mcap": statistics.median(vol_mcap) if vol_mcap else 0.0,
+        "advancers": sum(1 for c in chg24 if c > 0),
+        "decliners": sum(1 for c in chg24 if c < 0),
+    }
+
+
+# -------------------------------------------------------------- scoring layer
+# Transparent rules. Every point is traceable to an evidence line.
+
+def _clamp(x, lo=0.0, hi=1.0):
+    return max(lo, min(hi, x))
+
+
+def score(f):
+    signal_parts, risk_parts = [], []
+
+    # --- signal (0-100) ---
+    accel_pts = 30 * _clamp(math.log10(f["vol_accel"] + 1) / math.log10(11))
+    signal_parts.append((accel_pts,
+        f"volume acceleration {f['vol_accel']:.1f}x the hourly average "
+        f"(${f['h1_vol']:,.0f} in 1h vs ${f['h24_vol']:,.0f} in 24h)"))
+
+    pressure_pts = 20 * _clamp((f["buy_pressure"] - 0.5) * 2)
+    signal_parts.append((pressure_pts,
+        f"buy pressure {f['buy_pressure']:.0%} "
+        f"({f['h1_buys']} buys / {f['h1_sells']} sells in 1h)"))
+
+    breadth_pts = 20 * _clamp(math.log10(f["unique_traders_h1"] + 1) / 2.5)
+    signal_parts.append((breadth_pts,
+        f"{f['unique_traders_h1']} unique traders in the last hour"))
+
+    # healthy momentum band: +2%..+40% in 1h scores best; vertical moves don't
+    m = f["chg_h1"]
+    if 2 <= m <= 40:
+        momentum_pts = 15.0
+    elif 0 < m < 2:
+        momentum_pts = 15 * m / 2
+    elif m > 40:
+        momentum_pts = max(0.0, 15 - (m - 40) / 10)
+    else:
+        momentum_pts = 0.0
+    signal_parts.append((momentum_pts, f"price {m:+.1f}% in 1h, {f['chg_h24']:+.1f}% in 24h"))
+
+    depth_pts = 15 * _clamp(math.log10(f["reserve_usd"] + 1) / 6)
+    signal_parts.append((depth_pts,
+        f"${f['reserve_usd']:,.0f} pool liquidity against ${f['fdv_usd']:,.0f} FDV"))
+
+    # --- risk (0-100) ---
+    thin_pts = 30 * _clamp(1 - f["liq_ratio"] / 0.10)
+    risk_parts.append((thin_pts,
+        f"liquidity is {f['liq_ratio']:.1%} of FDV "
+        f"({'thin: exits move price hard' if f['liq_ratio'] < 0.05 else 'workable depth'})"))
+
+    extreme_pts = 25 * _clamp(abs(f["chg_h24"]) / 300)
+    risk_parts.append((extreme_pts,
+        f"24h move {f['chg_h24']:+.0f}%"
+        + (" — vertical moves mean late buyers fund early exits"
+           if abs(f["chg_h24"]) > 150 else "")))
+
+    age = f["age_hours"]
+    age_pts = 20 * _clamp(1 - (age or 999) / 72) if age is not None else 10
+    risk_parts.append((age_pts,
+        f"pool age {age:.0f}h" if age is not None else "pool age unknown"))
+
+    wash_pts = 15 * _clamp((f["turnover"] - 5) / 20)
+    risk_parts.append((wash_pts,
+        f"24h volume is {f['turnover']:.1f}x pool liquidity"
+        + (" — wash-trading smell" if f["turnover"] > 10 else "")))
+
+    sell_pts = 10 * _clamp((0.5 - f["buy_pressure"]) * 2)
+    risk_parts.append((sell_pts,
+        f"sell pressure {1 - f['buy_pressure']:.0%} of 1h trades"))
+
+    signal = round(sum(p for p, _ in signal_parts))
+    risk = round(sum(p for p, _ in risk_parts))
+    if risk >= 70:
+        verdict = "AVOID"
+    elif signal >= 55 and risk < 55:
+        verdict = "WATCH"
+    elif signal >= 55:
+        verdict = "CAUTION"
+    else:
+        verdict = "NOISE"
+    return {
+        "signal": signal, "risk": risk, "verdict": verdict,
+        "signal_evidence": [t for p, t in signal_parts if p >= 3],
+        "risk_evidence": [t for p, t in risk_parts if p >= 3],
+    }
+
+
+def coin_features(m):
+    return {
+        "name": f"{m.get('name','?')} ({(m.get('symbol') or '').upper()})",
+        "mcap": fnum(m.get("market_cap")),
+        "volume": fnum(m.get("total_volume")),
+        "vol_mcap": (fnum(m.get("total_volume")) / fnum(m.get("market_cap")))
+                    if fnum(m.get("market_cap")) > 0 else 0.0,
+        "chg_h1": fnum(m.get("price_change_percentage_1h_in_currency")),
+        "chg_h24": fnum(m.get("price_change_percentage_24h_in_currency"),
+                        fnum(m.get("price_change_percentage_24h"))),
+        "chg_7d": fnum(m.get("price_change_percentage_7d_in_currency")),
+        "ath_change": fnum(m.get("ath_change_percentage")),
+    }
+
+
+def score_coin(f, baseline):
+    """Layer 1: keyless ecosystem scan. Same verdict language as pools."""
+    signal_parts, risk_parts = [], []
+    median_vm = (baseline or {}).get("median_vol_mcap") or 0.1
+    ratio = f["vol_mcap"] / median_vm if median_vm > 0 else 0
+    signal_parts.append((35 * _clamp(math.log10(ratio + 1) / math.log10(21)),
+        f"volume/market-cap {f['vol_mcap']:.2f}, {ratio:.1f}x the ecosystem "
+        f"median ({money(f['volume'])} traded on {money(f['mcap'])} cap)"))
+    m = f["chg_h1"]
+    mom = 25.0 if 1 <= m <= 25 else (25 * m if 0 < m < 1 else
+          max(0.0, 25 - (m - 25) / 5) if m > 25 else 0.0)
+    signal_parts.append((mom, f"price {m:+.1f}% in 1h, {f['chg_h24']:+.1f}% in 24h"))
+    signal_parts.append((15 * _clamp(1 - math.log10(f["mcap"] + 1) / 9),
+        f"market cap {money(f['mcap'])} — long-tail territory, "
+        "below the radar of most dashboards"))
+    trend = 25 * _clamp(f["chg_7d"] / 50) if f["chg_7d"] > 0 else 0.0
+    signal_parts.append((trend, f"7d trend {f['chg_7d']:+.1f}% confirms the move "
+        "is not a single candle"))
+
+    risk_parts.append((30 * _clamp(abs(f["chg_h24"]) / 200),
+        f"24h move {f['chg_h24']:+.0f}%"
+        + (" — vertical; late buyers fund early exits"
+           if abs(f["chg_h24"]) > 100 else "")))
+    risk_parts.append((25 * _clamp((f["vol_mcap"] - 1) / 3),
+        f"volume/market-cap {f['vol_mcap']:.2f}"
+        + (" — churn this high usually means distribution or wash flow"
+           if f["vol_mcap"] > 1 else "")))
+    risk_parts.append((25 * _clamp(1 - math.log10(f["mcap"] + 1) / 7),
+        f"market cap {money(f['mcap'])}"
+        + (" — thin book, exits are expensive" if f["mcap"] < 5e6 else "")))
+    risk_parts.append((20 * _clamp(f["chg_7d"] / 300) if f["chg_7d"] > 0 else 0.0,
+        f"7d move {f['chg_7d']:+.0f}%, {f['ath_change']:.0f}% from ATH"))
+
+    signal = round(sum(p for p, _ in signal_parts))
+    risk = round(sum(p for p, _ in risk_parts))
+    if risk >= 70:
+        verdict = "AVOID"
+    elif signal >= 55 and risk < 55:
+        verdict = "WATCH"
+    elif signal >= 55:
+        verdict = "CAUTION"
+    else:
+        verdict = "NOISE"
+    return {
+        "signal": signal, "risk": risk, "verdict": verdict,
+        "signal_evidence": [t for p, t in signal_parts if p >= 3],
+        "risk_evidence": [t for p, t in risk_parts if p >= 3],
+        "features": f, "kind": "coin",
+    }
+
+
+# ------------------------------------------------------------------ outputs
+
+UNVERIFIED = [
+    "holder concentration (top-10 wallets) — not in the free-tier pool payload",
+    "mint / freeze authority status of the base token",
+    "whether volume is wash trading — turnover is a smell test, not proof",
+    "team, roadmap and social claims — the agent reads market data only",
+    "whether liquidity is locked or can be pulled by the deployer",
+]
+
+
+def money(x):
+    if x >= 1e9:
+        return f"${x/1e9:.2f}B"
+    if x >= 1e6:
+        return f"${x/1e6:.2f}M"
+    if x >= 1e3:
+        return f"${x/1e3:.1f}K"
+    return f"${x:.2f}"
+
+
+def _brief_section(lines, title, items, empty_msg):
+    lines += ["", f"## {title} ({len(items)})"]
+    if not items:
+        lines.append(empty_msg)
+    for s in items:
+        f = s["features"]
+        lines.append(
+            f"\n### {f['name']} — {s['verdict']} "
+            f"(signal {s['signal']}/100, risk {s['risk']}/100)"
+        )
+        for ev in s["signal_evidence"]:
+            lines.append(f"- {ev}")
+        for ev in s["risk_evidence"]:
+            lines.append(f"- risk: {ev}")
+        if f.get("address"):
+            lines.append(f"- pool: `{f['address']}`")
+
+
+def build_brief(coins, pools, baseline, sources, top):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        f"# Long-Tail Radar brief — {now}",
+        "",
+        f"Data: {sources}. Scanned {len(coins)} Solana-ecosystem coins "
+        f"(layer 1, keyless) and {len(pools)} Solana DEX pools "
+        "(layer 2, onchain; needs a free CoinGecko demo key for live data).",
+    ]
+    if baseline:
+        lines.append(
+            f"Category baseline ({baseline['coins']} coins ex-stables): "
+            f"median 24h move {baseline['median_chg24']:+.2f}%, "
+            f"{baseline['advancers']} advancers vs {baseline['decliners']} decliners, "
+            f"median volume/market-cap {baseline['median_vol_mcap']:.3f}."
+        )
+    _brief_section(
+        lines, "Watch list — ecosystem coins",
+        [s for s in coins if s["verdict"] in ("WATCH", "CAUTION")][:top],
+        "Nothing clears the signal bar right now. That is a valid answer.")
+    _brief_section(
+        lines, "Watch list — DEX pools",
+        [s for s in pools if s["verdict"] in ("WATCH", "CAUTION")][:top],
+        "No pool clears the signal bar right now.")
+    avoid = [s for s in coins + pools if s["verdict"] == "AVOID"][:top]
+    _brief_section(lines, "Avoid list", avoid,
+                   "Nothing trips the risk ceiling right now.")
+    lines += ["", "## What this agent could not verify"]
+    lines += [f"- {u}" for u in UNVERIFIED]
+    lines += [
+        "",
+        "Scores are deterministic rules over CoinGecko data, not predictions. "
+        "This brief is research tooling, not financial advice.",
+    ]
+    return "\n".join(lines)
+
+
+def build_dashboard(coins, pools, baseline, sources):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    badge = {"WATCH": "#2ea043", "CAUTION": "#d29922",
+             "AVOID": "#f85149", "NOISE": "#8b949e"}
+    combined = sorted(coins + pools,
+                      key=lambda s: s["signal"] - s["risk"], reverse=True)
+    cards = []
+    for s in combined[:6]:
+        f = s["features"]
+        ev = "".join(f"<li>{html.escape(e)}</li>" for e in s["signal_evidence"][:3])
+        if s.get("kind") == "coin":
+            meta = (f"cap {money(f['mcap'])} · vol/cap {f['vol_mcap']:.2f} · "
+                    f"1h {f['chg_h1']:+.1f}% · 24h {f['chg_h24']:+.1f}%")
+        else:
+            meta = (f"liq {money(f['reserve_usd'])} · FDV {money(f['fdv_usd'])} · "
+                    f"1h {f['chg_h1']:+.1f}% · 24h {f['chg_h24']:+.1f}%")
+        cards.append(f"""
+        <div class="card">
+          <div class="card-head"><span class="name">{html.escape(f['name'])}</span>
+          <span class="badge" style="background:{badge[s['verdict']]}">{s['verdict']}</span></div>
+          <div class="scores">signal <b>{s['signal']}</b>/100 · risk <b>{s['risk']}</b>/100</div>
+          <div class="bar"><div style="width:{s['signal']}%;background:#2ea043"></div></div>
+          <div class="bar"><div style="width:{s['risk']}%;background:#f85149"></div></div>
+          <ul>{ev}</ul>
+          <div class="meta">{meta}</div>
+        </div>""")
+    coin_rows = []
+    for s in coins[:25]:
+        f = s["features"]
+        coin_rows.append(
+            f"<tr><td>{html.escape(f['name'])}</td>"
+            f"<td><span class='badge' style='background:{badge[s['verdict']]}'>"
+            f"{s['verdict']}</span></td>"
+            f"<td>{s['signal']}</td><td>{s['risk']}</td>"
+            f"<td>{money(f['mcap'])}</td><td>{f['vol_mcap']:.2f}</td>"
+            f"<td>{f['chg_h1']:+.1f}%</td><td>{f['chg_h24']:+.1f}%</td>"
+            f"<td>{f['chg_7d']:+.1f}%</td></tr>"
+        )
+    rows = []
+    for s in pools:
+        f = s["features"]
+        rows.append(
+            f"<tr><td>{html.escape(f['name'])}</td>"
+            f"<td><span class='badge' style='background:{badge[s['verdict']]}'>"
+            f"{s['verdict']}</span></td>"
+            f"<td>{s['signal']}</td><td>{s['risk']}</td>"
+            f"<td>{f['vol_accel']:.1f}x</td><td>{f['buy_pressure']:.0%}</td>"
+            f"<td>{f['unique_traders_h1']}</td>"
+            f"<td>{money(f['reserve_usd'])}</td>"
+            f"<td>{f['liq_ratio']:.1%}</td>"
+            f"<td>{f['chg_h1']:+.1f}%</td><td>{f['chg_h24']:+.1f}%</td></tr>"
+        )
+    base = ""
+    if baseline:
+        base = (f"Solana ecosystem baseline ({baseline['coins']} coins ex-stables): "
+                f"median 24h {baseline['median_chg24']:+.2f}% · "
+                f"{baseline['advancers']} up / {baseline['decliners']} down")
+    unverified = "".join(f"<li>{html.escape(u)}</li>" for u in UNVERIFIED)
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Long-Tail Radar — Solana long-tail anomaly agent</title>
+<style>
+body{{background:#0d1117;color:#e6edf3;font-family:-apple-system,Segoe UI,Roboto,sans-serif;
+margin:0;padding:24px;max-width:1100px;margin-inline:auto}}
+h1{{font-size:26px;margin:0 0 4px}} .sub{{color:#8b949e;margin-bottom:20px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}}
+.card{{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:14px}}
+.card-head{{display:flex;justify-content:space-between;align-items:center}}
+.name{{font-weight:700}} .badge{{color:#fff;font-size:11px;font-weight:700;
+padding:2px 8px;border-radius:20px}}
+.scores{{color:#8b949e;font-size:13px;margin:8px 0 4px}}
+.bar{{height:6px;background:#21262d;border-radius:3px;margin:3px 0;overflow:hidden}}
+.bar div{{height:100%}} ul{{margin:8px 0;padding-left:18px;font-size:13px;color:#c9d1d9}}
+.meta{{font-size:12px;color:#8b949e}}
+table{{width:100%;border-collapse:collapse;margin-top:24px;font-size:13px}}
+th,td{{text-align:right;padding:6px 8px;border-bottom:1px solid #21262d}}
+th:first-child,td:first-child{{text-align:left}} th{{color:#8b949e}}
+footer{{color:#8b949e;font-size:13px;margin-top:28px;line-height:1.5}}
+</style></head><body>
+<h1>📡 Long-Tail Radar</h1>
+<div class="sub">Solana long-tail anomaly agent · {now} · data: {html.escape(sources)}<br>{html.escape(base)}</div>
+<div class="grid">{''.join(cards)}</div>
+<h2 style="font-size:17px;margin-top:28px">Layer 1 — ecosystem coins (top 25 by signal − risk)</h2>
+<table><tr><th>Coin</th><th>Verdict</th><th>Signal</th><th>Risk</th><th>Market cap</th>
+<th>Vol/cap</th><th>1h</th><th>24h</th><th>7d</th></tr>
+{''.join(coin_rows)}</table>
+<h2 style="font-size:17px;margin-top:28px">Layer 2 — DEX pools</h2>
+<table><tr><th>Pool</th><th>Verdict</th><th>Signal</th><th>Risk</th><th>Vol accel</th>
+<th>Buy %</th><th>Traders 1h</th><th>Liquidity</th><th>Liq/FDV</th><th>1h</th><th>24h</th></tr>
+{''.join(rows)}</table>
+<footer><b>What this agent could not verify:</b><ul>{unverified}</ul>
+Scores are deterministic rules over CoinGecko data, not predictions.
+Research tooling, not financial advice. Built during the CoinGecko × Superteam
+Long Tail hackathon (AI Agents track).</footer>
+</body></html>"""
+
+
+# ---------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(description="Long-Tail Radar")
+    ap.add_argument("--offline", action="store_true",
+                    help="use bundled sample data instead of the live API")
+    ap.add_argument("--top", type=int, default=5, help="watch/avoid list size")
+    ap.add_argument("--out", default=os.path.join(HERE, "output"),
+                    help="directory for brief.md and dashboard.html")
+    ap.add_argument("--json", action="store_true", help="print JSON instead of brief")
+    args = ap.parse_args()
+
+    pools_data, pools_src = fetch("trending_pools", POOLS_URL, args.offline)
+    try:
+        new_data, new_src = fetch("new_pools", NEW_POOLS_URL, args.offline)
+    except RuntimeError:
+        new_data, new_src = {"data": []}, "unavailable"
+    markets_data, markets_src = fetch("markets", MARKETS_URL, args.offline)
+    sources = f"pools: {pools_src} + {new_src}; markets: {markets_src}"
+
+    # merge trending + freshly created pools, dedupe by address
+    merged, seen = [], set()
+    for pool in pools_data.get("data", []) + new_data.get("data", []):
+        addr = pool.get("attributes", {}).get("address")
+        if addr and addr not in seen:
+            seen.add(addr)
+            merged.append(pool)
+
+    now = datetime.now(timezone.utc)
+    baseline = category_baseline(markets_data)
+
+    coins = []
+    for m in markets_data:
+        if (m.get("symbol") or "").lower() in STABLES or not m.get("market_cap"):
+            continue
+        coins.append(score_coin(coin_features(m), baseline))
+    coins.sort(key=lambda s: (s["signal"] - s["risk"]), reverse=True)
+
+    pools = []
+    for pool in merged:
+        feats = pool_features(pool, now)
+        result = score(feats)
+        result["features"] = feats
+        result["kind"] = "pool"
+        pools.append(result)
+    pools.sort(key=lambda s: (s["signal"] - s["risk"]), reverse=True)
+
+    os.makedirs(args.out, exist_ok=True)
+    brief = build_brief(coins, pools, baseline, sources, args.top)
+    with open(os.path.join(args.out, "brief.md"), "w") as fh:
+        fh.write(brief + "\n")
+    with open(os.path.join(args.out, "dashboard.html"), "w") as fh:
+        fh.write(build_dashboard(coins, pools, baseline, sources))
+
+    if args.json:
+        print(json.dumps({"sources": sources, "baseline": baseline,
+                          "coins": coins, "pools": pools},
+                         indent=2, default=str))
+    else:
+        print(brief)
+        print(f"\n[radar] wrote {args.out}/brief.md and {args.out}/dashboard.html")
+
+
+if __name__ == "__main__":
+    main()
