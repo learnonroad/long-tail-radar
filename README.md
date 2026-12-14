@@ -35,10 +35,16 @@ evidence lines that produced the score. When nothing clears the bar, it
 says so. When it cannot verify holder concentration, mint authority, or
 liquidity locks, it says that too, in the brief, every time.
 
-Cross-layer corroboration happens naturally: in the sample run below, the
-agent independently flagged **PUNCH** in the coin layer (signal 86) and
-the **Punch/SOL pool** in the pool layer (signal 58) — same move, two
-data sources, one story.
+**Cross-layer corroboration.** CoinGecko's markets list and its onchain
+pool feed are independent pipelines. When both flag the same token, the
+brief marks it `⇄ both layers` — and when the coin layer sees vertical
+extension the pool payload cannot see (PUNCH was +920% in 7d), the pool
+verdict inherits the caution instead of issuing a clean WATCH.
+
+**Memory.** The agent remembers its last run's verdicts
+(`output/state.json`) and opens each brief with what changed: new flags,
+cleared flags, verdict flips. A monitor that cannot say what changed
+since yesterday is just a snapshot.
 
 ## Run it
 
@@ -54,45 +60,58 @@ python3 radar.py --json       # machine-readable output for other agents
 Outputs: `output/brief.md` (the cited brief) and `output/dashboard.html`
 (self-contained dashboard — open it in any browser, no server needed).
 
-**API key:** Layer 1 works keyless. CoinGecko's onchain endpoints want an
-API key; a free Demo key from coingecko.com/en/api unlocks live Layer 2:
+**API key:** Layer 1 works keyless. Layer 2's trending-pools endpoint
+answers keyless until its quota runs out (then HTTP 401), and the
+new-pools endpoint wants a key; a free Demo key from
+coingecko.com/en/api makes Layer 2 reliably live:
 
 ```bash
 COINGECKO_API_KEY=your-demo-key python3 radar.py
 ```
 
 Without a key, Layer 2 falls back to cache, then to the bundled sample
-capture — the demo never dies on a rate limit. Responses are cached for
-120s to respect free-tier quotas.
+capture — the demo never dies on a rate limit, and the brief always
+labels which source each layer actually used.
 
-## Sample output (live run, 2026-12-14)
+## Sample output (bundled capture, 2026-12-14)
 
 ```
-# Long-Tail Radar brief — 2026-12-14 14:42 UTC
+# Long-Tail Radar brief — 2026-12-14 14:46 UTC
 
-Scanned 233 Solana-ecosystem coins (layer 1) and 20 Solana DEX pools (layer 2).
-Category baseline: median 24h move -0.05%, 105 advancers vs 128 decliners,
-median volume/market-cap 0.119.
+Verdicts: 8 WATCH · 5 CAUTION · 1 AVOID across 253 candidates.
+
+Scanned 233 Solana-ecosystem coins (layer 1, keyless) and 20 Solana DEX pools (layer 2, onchain).
+Category baseline (233 coins ex-stables): median 24h move -0.14%,
+101 advancers vs 132 decliners, median volume/market-cap 0.118.
 
 ## Watch list — ecosystem coins
 
-### Portal (PORTAL) — WATCH (signal 78/100, risk 4/100)
-- volume/market-cap 0.91, 7.7x the ecosystem median ($12.06M traded on $13.28M cap)
-- price +1.7% in 1h, +1.0% in 24h
+### Portal (PORTAL) — WATCH (signal 78/100, risk 10/100)
+- volume/market-cap 0.90, 7.7x the ecosystem median ($11.98M traded on $13.23M cap)
+- price +1.7% in 1h, +0.9% in 24h
 - 7d trend +62.9% confirms the move is not a single candle
+- risk: 7d move +63%, -12% vs its 7d median price
 
-### Punch (PUNCH) — WATCH (signal 86/100, risk 34/100)
-- volume/market-cap 1.75, 14.8x the ecosystem median
-- price +11.2% in 1h, +33.9% in 24h
-- risk: churn this high usually means distribution or wash flow
-- risk: 7d move +920%
+### Nietzschean Penguin (PENGUIN) — CAUTION (signal 61/100, risk 25/100)
+- volume/market-cap 0.60, 5.1x the ecosystem median
+- 7d trend +580.7% — too vertical to count as confirmation
+- risk: 7d move +581%, +479% vs its 7d median price
+- risk: extension cap — verdict held at CAUTION
 
 ## Watch list — DEX pools
 
-### JOB / SOL — WATCH (signal 61/100, risk 5/100)
-- volume acceleration 1.8x the hourly average ($77,017 in 1h)
-- buy pressure 58% (560 buys / 406 sells in 1h)
-- 149 unique traders in the last hour
+### Punch / SOL — CAUTION ⇄ both layers (signal 58/100, risk 7/100)
+- volume acceleration 1.0x the hourly average ($106,520 in 1h)
+- 435 unique traders in the last hour
+- cross-layer: also flagged in the coin layer (CAUTION, signal 66)
+- risk: cross-layer: coin layer sees 7d +920% extension the pool
+  payload cannot — verdict held at CAUTION
+
+## Avoid list
+
+### snowball (SNOWBALL) — AVOID (signal 45/100, risk 72/100)
+- risk: 24h move +1439% — vertical; late buyers fund early exits
+- risk: 7d move +1317%, +1328% vs its 7d median price
 
 ## What this agent could not verify
 - holder concentration (top-10 wallets)
@@ -119,8 +138,30 @@ CoinGecko API ──► fetch layer ──► feature layer ──► scoring �
   an evidence line in the brief. No LLM in the loop, no black box:
   two runs on the same data give the same verdict, and a judge can audit
   any score by reading `score()` / `score_coin()` in `radar.py`.
-- **Outputs** — human brief, visual dashboard, and `--json` so other
-  agents can consume the radar as a tool.
+- **Outputs** — human brief, visual dashboard, `--json` so other
+  agents can consume the radar as a tool, and `output/state.json`
+  verdict memory for run-to-run diffs.
+
+## Calibration check (2026-12-14, live data)
+
+V1's risk model was too lenient, and we checked instead of guessing.
+Across 233 ecosystem coins, median risk was 1/100 and the p90 was 4;
+a token up +920% in 7 days (PUNCH) scored WATCH at risk 34, and
+nothing reached AVOID — not even a +1,473% 24h mover. Using the 7d
+sparkline in the same markets call, flagged coins sat at a median
++27% above their own 7d median price (unflagged: −1%), i.e. flags
+skewed late, driven by a vertical tail.
+
+Fixes, all in `score_coin()` / `score()` and auditable there:
+extension risk from 7d move *and* distance above the 7d median price;
+trend-confirmation points decay past +150%/7d instead of rewarding
+verticals; a hard cap — 7d > +300% (or pool 24h > +150%) can never
+earn a clean WATCH; volume anomalies with both 1h and 24h red are
+capped below the flag bar (distribution until proven otherwise).
+Same capture after the fix: 6 WATCH · 3 CAUTION · 1 AVOID in the coin
+layer (was 9 · 1 · 0), PUNCH and PENGUIN held at CAUTION, SNOWBALL
+correctly AVOID. This is a sanity check on live distributions, not a
+backtest — the agent has no track record yet and claims none.
 
 ## Honest limitations
 
@@ -129,8 +170,9 @@ CoinGecko API ──► fetch layer ──► feature layer ──► scoring �
 - Free-tier data has no holder distribution, authority flags, or
   liquidity-lock status — the brief lists these as unverified rather
   than guessing.
-- Keyless onchain access is quota-limited and intermittent; a free
-  Demo key makes Layer 2 reliably live.
+- Keyless onchain access is quota-limited and intermittent (trending
+  pools answered, then 401'd, in the same evening); a free Demo key
+  makes Layer 2 reliably live. Fallbacks are labelled in the brief.
 - Trending pools skew toward already-moving tokens; the freshest
   launches need the new-pools endpoint (included, key permitting).
 
