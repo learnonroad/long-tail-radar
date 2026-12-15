@@ -17,7 +17,9 @@ claim, and an explicit list of what it could not verify.
 ## What it does
 
 **Layer 1 — ecosystem scan (keyless, always live).** Pulls the top 250
-Solana-ecosystem coins from CoinGecko `coins/markets`, builds a category
+Solana-ecosystem coins from CoinGecko `coins/markets`, excludes stables,
+wrapped/bridged assets and tokenized securities (Ondo/xStock/PreStocks —
+equity-market plumbing, not long-tail crypto), builds a category
 baseline (median 24h move, advancers vs decliners, median
 volume/market-cap), and flags anomalies against that baseline: volume
 running many multiples of the median, healthy momentum bands, 7-day trend
@@ -38,8 +40,11 @@ liquidity locks, it says that too, in the brief, every time.
 **Cross-layer corroboration.** CoinGecko's markets list and its onchain
 pool feed are independent pipelines. When both flag the same token, the
 brief marks it `⇄ both layers` — and when the coin layer sees vertical
-extension the pool payload cannot see (PUNCH was +920% in 7d), the pool
-verdict inherits the caution instead of issuing a clean WATCH.
+extension the pool payload cannot see (in the 2026-12-14 capture, PUNCH
+was +920% in 7d), the pool verdict inherits the caution instead of
+issuing a clean WATCH. Corroboration only counts within one capture
+moment: if one layer is live and the other fell back to the sample, the
+brief says so and does not count the match.
 
 **Memory.** The agent remembers its last run's verdicts
 (`output/state.json`) and opens each brief with what changed: new flags,
@@ -76,29 +81,31 @@ labels which source each layer actually used.
 ## Sample output (bundled capture, 2026-12-14)
 
 ```
-# Long-Tail Radar brief — 2026-12-14 14:46 UTC
+# Long-Tail Radar brief — (sample capture 2026-12-14 14:46 UTC)
 
-Verdicts: 8 WATCH · 5 CAUTION · 1 AVOID across 253 candidates.
+Verdicts: 5 WATCH · 7 CAUTION · 1 AVOID across 207 candidates.
 
-Scanned 233 Solana-ecosystem coins (layer 1, keyless) and 20 Solana DEX pools (layer 2, onchain).
-Category baseline (233 coins ex-stables): median 24h move -0.14%,
-101 advancers vs 132 decliners, median volume/market-cap 0.118.
+Scanned 187 Solana-ecosystem coins (layer 1, keyless) and 20 Solana DEX pools (layer 2, onchain);
+63 stables / wrapped / bridged / tokenized securities excluded.
+Category baseline (187 coins, exclusions applied): median 24h move -0.14%,
+79 advancers vs 108 decliners, median volume/market-cap 0.122.
 
-## Watch list — ecosystem coins
+## Watch list — ecosystem coins (sample capture, not live)
 
 ### Portal (PORTAL) — WATCH (signal 78/100, risk 10/100)
-- volume/market-cap 0.90, 7.7x the ecosystem median ($11.98M traded on $13.23M cap)
+- volume/market-cap 0.90, 7.4x the ecosystem median ($11.98M traded on $13.23M cap)
 - price +1.7% in 1h, +0.9% in 24h
 - 7d trend +62.9% confirms the move is not a single candle
 - risk: 7d move +63%, -12% vs its 7d median price
 
 ### Nietzschean Penguin (PENGUIN) — CAUTION (signal 61/100, risk 25/100)
-- volume/market-cap 0.60, 5.1x the ecosystem median
+- volume/market-cap 0.60, 4.9x the ecosystem median
 - 7d trend +580.7% — too vertical to count as confirmation
 - risk: 7d move +581%, +479% vs its 7d median price
-- risk: extension cap — verdict held at CAUTION
+- risk: extension cap: move is already vertical (7d > +300% or > +200%
+  above 7d median) — verdict held at CAUTION
 
-## Watch list — DEX pools
+## Watch list — DEX pools (sample capture, not live)
 
 ### Punch / SOL — CAUTION ⇄ both layers (signal 58/100, risk 7/100)
 - volume acceleration 1.0x the hourly average ($106,520 in 1h)
@@ -155,13 +162,27 @@ skewed late, driven by a vertical tail.
 Fixes, all in `score_coin()` / `score()` and auditable there:
 extension risk from 7d move *and* distance above the 7d median price;
 trend-confirmation points decay past +150%/7d instead of rewarding
-verticals; a hard cap — 7d > +300% (or pool 24h > +150%) can never
-earn a clean WATCH; volume anomalies with both 1h and 24h red are
-capped below the flag bar (distribution until proven otherwise).
+verticals; a hard cap — 7d > +300% can never earn a clean WATCH;
+volume anomalies with both 1h and 24h red are capped below the flag bar
+(distribution until proven otherwise).
 Same capture after the fix: 6 WATCH · 3 CAUTION · 1 AVOID in the coin
 layer (was 9 · 1 · 0), PUNCH and PENGUIN held at CAUTION, SNOWBALL
-correctly AVOID. This is a sanity check on live distributions, not a
-backtest — the agent has no track record yet and claims none.
+correctly AVOID.
+
+A second live check on 2026-12-15 found four more real faults, all fixed
+and re-verified the same day: tokenized securities (an Ondo-tokenized
+ETF, OpenAI PreStocks) were flagging as long-tail WATCHes — now excluded
+with wrapped/bridged assets; a coin churning 2.67x its market cap while
+down 9–11% in 24h scored a clean WATCH — heavy churn into a falling
+price now caps at CAUTION; a pool up +92%/24h scored WATCH at risk
+11/100 — the pool extension cap came down from +150% to +75%/24h; and
+with Layer 2 on sample fallback, cross-layer "corroboration" compared
+live coin data against yesterday's pools (PUNCH −30% live vs +30% in the
+sample, same brief) — matches across different captures are now labelled
+stale and never counted. On the bundled capture the coin layer now reads
+4 WATCH · 4 CAUTION · 1 AVOID. This is a sanity check on live
+distributions, not a backtest — the agent has no track record yet and
+claims none.
 
 ## Honest limitations
 

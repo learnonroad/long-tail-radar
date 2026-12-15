@@ -46,6 +46,20 @@ CACHE_DIR = os.path.join(HERE, ".cache")
 SAMPLE_PATH = os.path.join(HERE, "sample_data.json")
 CACHE_TTL = 120  # seconds; free tier is rate-limited, cache aggressively
 STABLES = {"usdt", "usdc", "dai", "usds", "pyusd", "usde", "fdusd", "tusd"}
+# Not long-tail crypto anomalies: tokenized securities (Ondo/xStock/
+# PreStocks/Backpack) trade on equity-market plumbing, and wrapped or
+# bridged assets just mirror another chain's price. Their volume/market-cap
+# churn flagged as WATCH in live runs (2026-12-15), so they are excluded
+# from candidates and from the category baseline.
+EXCLUDED_NAME_MARKERS = ("tokenized", "xstock", "prestocks",
+                         "backpack securities", "wrapped", "bridged")
+
+
+def is_excluded(m):
+    if (m.get("symbol") or "").lower() in STABLES:
+        return True
+    name = (m.get("name") or "").lower()
+    return any(marker in name for marker in EXCLUDED_NAME_MARKERS)
 
 
 # ---------------------------------------------------------------- data layer
@@ -188,8 +202,7 @@ def category_baseline(markets):
     """Median behaviour of the Solana ecosystem list, stables excluded."""
     rows = [
         m for m in markets
-        if (m.get("symbol") or "").lower() not in STABLES
-        and m.get("market_cap")
+        if not is_excluded(m) and m.get("market_cap")
     ]
     if not rows:
         return None
@@ -286,12 +299,14 @@ def score(f):
 
     signal = round(sum(p for p, _ in signal_parts))
     risk = round(sum(p for p, _ in risk_parts))
-    # A pool already up >150% in 24h never earns a clean WATCH, however
+    # A pool already up >75% in 24h never earns a clean WATCH, however
     # healthy its microstructure looks: the move has largely happened.
-    cap = "CAUTION" if f["chg_h24"] > 150 else None
+    # (Was +150%; a +92%/24h pool still scored a clean WATCH at risk
+    # 11/100 in the 2026-12-15 live check, so the bar came down.)
+    cap = "CAUTION" if f["chg_h24"] > 75 else None
     if cap and signal >= 55 and risk < 55:
         risk_parts.append((0,
-            "extension cap: +150% in 24h — verdict held at CAUTION"))
+            "extension cap: +75% in 24h — verdict held at CAUTION"))
     return {
         "signal": signal, "risk": risk, "verdict": _verdict(signal, risk, cap),
         "signal_evidence": [t for p, t in signal_parts if p >= 3],
@@ -403,6 +418,15 @@ def score_coin(f, baseline):
                      "(1h and 24h both red) — signal capped below the flag bar")
     # Vertical extension never earns a clean WATCH.
     cap = None
+    # Heavy churn into a falling price is distribution, not accumulation:
+    # volume above the whole market cap with 24h down >5% caps at CAUTION
+    # even if the last hour bounced (live check 2026-12-15 flagged a
+    # -9%/24h, 2.67x churn coin as a clean WATCH).
+    if f["vol_mcap"] > 1 and f["chg_h24"] <= -5:
+        cap = "CAUTION"
+        if signal >= 55 and risk < 55:
+            notes.append("distribution cap: volume/market-cap above 1 "
+                         "with 24h price down — verdict held at CAUTION")
     if f["chg_7d"] > 300 or (ext is not None and ext > 2.0):
         cap = "CAUTION"
         if signal >= 55 and risk < 55:
@@ -418,13 +442,19 @@ def score_coin(f, baseline):
     }
 
 
-def corroborate(coins, pools):
+def corroborate(coins, pools, same_capture=True):
     """Cross-layer check: same token flagged by both data sources.
 
     CoinGecko's markets list and its onchain pool feed are independent
     pipelines; when both flag the same symbol, that is stronger evidence
     than either alone — and when the coin layer sees vertical extension
     the pool payload cannot see, the pool verdict inherits the caution.
+
+    Only valid when both layers describe the same moment. When one layer
+    is live and the other fell back to the bundled sample, the two can
+    flatly contradict each other (2026-12-15: live coin layer had PUNCH
+    -30%/24h while the sample pool still showed +30%), so a match is
+    noted as stale and never counted as corroboration or inherited risk.
     """
     by_symbol = {}
     for c in coins:
@@ -437,6 +467,15 @@ def corroborate(coins, pools):
             continue
         p["coin_match"] = coin["features"]["name"]
         coin.setdefault("pool_match", p["features"]["name"])
+        if not same_capture:
+            if coin["verdict"] in ("WATCH", "CAUTION") and \
+                    p["verdict"] in ("WATCH", "CAUTION"):
+                note = ("cross-layer match exists, but the two layers are "
+                        "from different captures (see Data line) — not "
+                        "counted as corroboration")
+                p["signal_evidence"].append(note)
+                coin["signal_evidence"].append(note)
+            continue
         cf = coin["features"]
         ext = cf.get("ext_vs_median")
         if cf["chg_7d"] > 300 or (ext is not None and ext > 2.0):
@@ -541,7 +580,9 @@ def _brief_section(lines, title, items, empty_msg):
             lines.append(f"- pool: `{f['address']}`")
 
 
-def build_brief(coins, pools, baseline, sources, top, changes=None):
+def build_brief(coins, pools, baseline, sources, top, changes=None,
+                excluded=0, mixed_capture=False, pools_stale=False,
+                markets_stale=False):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     counts = {v: sum(1 for s in coins + pools if s["verdict"] == v)
               for v in ("WATCH", "CAUTION", "AVOID")}
@@ -552,12 +593,19 @@ def build_brief(coins, pools, baseline, sources, top, changes=None):
         f"{counts['AVOID']} AVOID** across {len(coins) + len(pools)} candidates.",
         "",
         f"Scanned {len(coins)} Solana-ecosystem coins (layer 1, keyless) and "
-        f"{len(pools)} Solana DEX pools (layer 2, onchain).",
+        f"{len(pools)} Solana DEX pools (layer 2, onchain)"
+        + (f"; {excluded} stables / wrapped / bridged / tokenized "
+           "securities excluded." if excluded else "."),
         f"Data: {sources}.",
     ]
+    if mixed_capture:
+        lines.append(
+            "⚠️ Mixed capture: the two layers are from different moments "
+            "(one live, one fallback), so cross-layer matches are noted "
+            "but not counted as corroboration.")
     if baseline:
         lines.append(
-            f"Category baseline ({baseline['coins']} coins ex-stables): "
+            f"Category baseline ({baseline['coins']} coins, exclusions applied): "
             f"median 24h move {baseline['median_chg24']:+.2f}%, "
             f"{baseline['advancers']} advancers vs {baseline['decliners']} decliners, "
             f"median volume/market-cap {baseline['median_vol_mcap']:.3f}."
@@ -569,17 +617,23 @@ def build_brief(coins, pools, baseline, sources, top, changes=None):
         else:
             lines.append("- No flag changes. The long tail is quiet, "
                          "or the same names still deserve attention.")
-    _brief_section(
-        lines, "Watch list — ecosystem coins",
-        [s for s in coins if s["verdict"] in ("WATCH", "CAUTION")][:top],
-        "Nothing clears the signal bar right now. That is a valid answer.")
-    _brief_section(
-        lines, "Watch list — DEX pools",
-        [s for s in pools if s["verdict"] in ("WATCH", "CAUTION")][:top],
-        "No pool clears the signal bar right now.")
-    avoid = [s for s in coins + pools if s["verdict"] == "AVOID"][:top]
-    _brief_section(lines, "Avoid list", avoid,
-                   "Nothing trips the risk ceiling right now.")
+    for title, items, empty in (
+        ("Watch list — ecosystem coins"
+         + (" (sample capture, not live)" if markets_stale else ""),
+         [s for s in coins if s["verdict"] in ("WATCH", "CAUTION")],
+         "Nothing clears the signal bar right now. That is a valid answer."),
+        ("Watch list — DEX pools"
+         + (" (sample capture, not live)" if pools_stale else ""),
+         [s for s in pools if s["verdict"] in ("WATCH", "CAUTION")],
+         "No pool clears the signal bar right now."),
+        ("Avoid list",
+         [s for s in coins + pools if s["verdict"] == "AVOID"],
+         "Nothing trips the risk ceiling right now."),
+    ):
+        _brief_section(lines, title, items[:top], empty)
+        if len(items) > top:
+            lines.append(f"\n(+{len(items) - top} more flagged beyond "
+                         f"--top {top}; full list in --json / dashboard)")
     lines += ["", "## What this agent could not verify"]
     lines += [f"- {u}" for u in UNVERIFIED]
     lines += [
@@ -602,9 +656,16 @@ def build_dashboard(coins, pools, baseline, sources, changes=None):
         for v in ("WATCH", "CAUTION", "AVOID"))
     summary += (f'<span class="pill">{len(coins) + len(pools)} candidates '
                 f'scanned</span>')
-    combined = sorted(coins + pools,
-                      key=lambda s: s["signal"] - s["risk"], reverse=True)
+    # Cards are the flagged names only — a NOISE coin must never headline
+    # the dashboard just because few names cleared the bar.
+    combined = sorted(
+        [s for s in coins + pools
+         if s["verdict"] in ("WATCH", "CAUTION", "AVOID")],
+        key=lambda s: s["signal"] - s["risk"], reverse=True)
     cards = []
+    if not combined:
+        cards.append('<div class="card">Nothing clears the signal bar '
+                     'right now. That is a valid answer.</div>')
     for s in combined[:6]:
         f = s["features"]
         ev = "".join(f"<li>{html.escape(e)}</li>" for e in s["signal_evidence"][:3])
@@ -657,7 +718,7 @@ def build_dashboard(coins, pools, baseline, sources, changes=None):
         )
     base = ""
     if baseline:
-        base = (f"Solana ecosystem baseline ({baseline['coins']} coins ex-stables): "
+        base = (f"Solana ecosystem baseline ({baseline['coins']} coins, exclusions applied): "
                 f"median 24h {baseline['median_chg24']:+.2f}% · "
                 f"{baseline['advancers']} up / {baseline['decliners']} down")
     unverified = "".join(f"<li>{html.escape(u)}</li>" for u in UNVERIFIED)
@@ -745,9 +806,10 @@ def main():
     now = datetime.now(timezone.utc)
     baseline = category_baseline(markets_data)
 
-    coins = []
+    coins, excluded = [], 0
     for m in markets_data:
-        if (m.get("symbol") or "").lower() in STABLES or not m.get("market_cap"):
+        if is_excluded(m) or not m.get("market_cap"):
+            excluded += 1
             continue
         coins.append(score_coin(coin_features(m), baseline))
     coins.sort(key=lambda s: (s["signal"] - s["risk"]), reverse=True)
@@ -760,14 +822,28 @@ def main():
         result["kind"] = "pool"
         pools.append(result)
     pools.sort(key=lambda s: (s["signal"] - s["risk"]), reverse=True)
-    corroborate(coins, pools)
+    # Corroboration is only meaningful within one capture moment: both
+    # layers live, or both from the bundled sample (offline demo).
+    def _capture_class(src):
+        if src.startswith("live"):
+            return "live"
+        if src.startswith("bundled sample"):
+            return "sample"
+        return "cache"
+    same_capture = _capture_class(pools_src) == _capture_class(markets_src) \
+        and _capture_class(pools_src) in ("live", "sample")
+    corroborate(coins, pools, same_capture=same_capture)
     # corroboration can change verdicts; keep ordering honest
     coins.sort(key=lambda s: (s["signal"] - s["risk"]), reverse=True)
     pools.sort(key=lambda s: (s["signal"] - s["risk"]), reverse=True)
 
     os.makedirs(args.out, exist_ok=True)
     changes = diff_changes(load_state(args.out), coins, pools)
-    brief = build_brief(coins, pools, baseline, sources, args.top, changes)
+    brief = build_brief(
+        coins, pools, baseline, sources, args.top, changes,
+        excluded=excluded, mixed_capture=not same_capture,
+        pools_stale=_capture_class(pools_src) != "live",
+        markets_stale=_capture_class(markets_src) != "live")
     with open(os.path.join(args.out, "brief.md"), "w") as fh:
         fh.write(brief + "\n")
     with open(os.path.join(args.out, "dashboard.html"), "w") as fh:
