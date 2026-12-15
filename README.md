@@ -197,6 +197,43 @@ claims none.
 - Trending pools skew toward already-moving tokens; the freshest
   launches need the new-pools endpoint (included, key permitting).
 
+## Screenshots
+
+Frames from the demo video (sample capture, 2026-12-14 — labelled as
+such, not live data):
+
+![Two layers scored against the ecosystem baseline](docs/screenshots/two-layers.png)
+
+![Cross-layer caution: a vertical move never gets a clean WATCH](docs/screenshots/cross-layer-caution.png)
+
+![Verdict cards from the self-contained dashboard](docs/screenshots/dashboard.png)
+
+## How CoinGecko API is used
+
+CoinGecko data is the product's only input, in two independent layers:
+
+- **Layer 1** calls `GET /api/v3/coins/markets?vs_currency=usd&category=solana-ecosystem`
+  (top 250, with 1h/24h/7d price change and 7d sparkline). It runs
+  keyless and drives the category baseline every coin is scored against.
+- **Layer 2** calls the onchain endpoints
+  `GET /api/v3/onchain/networks/solana/trending_pools` and
+  `GET /api/v3/onchain/networks/solana/new_pools` for pool volume,
+  transactions, unique traders, liquidity and FDV. A free Demo key
+  (see `.env.example`) makes this layer reliably live; without one it
+  degrades to cache, then to the bundled sample capture, and the brief
+  labels the source each layer actually used.
+
+Every number in the brief and dashboard is traceable to one of these
+responses. Data by [CoinGecko](https://www.coingecko.com).
+
+## How Solana is used
+
+The agent monitors Solana specifically: the Layer 1 universe is
+CoinGecko's `solana-ecosystem` category, and Layer 2 reads Solana DEX
+pools (`onchain/networks/solana/...`) — pool age, buy/sell pressure,
+unique-trader breadth and liquidity-to-FDV on Solana venues. It is
+read-only by design: no wallet connection, no signing, no trading.
+
 ## Hackathon note
 
 Built during the **CoinGecko × Superteam "Long Tail" hackathon**
